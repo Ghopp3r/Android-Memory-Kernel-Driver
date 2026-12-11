@@ -34,8 +34,23 @@ enum drv_sensor_layout {
 	DRV_SENSOR_LAYOUT_AIDL_V1 = 1,
 	DRV_SENSOR_LAYOUT_COUNT,
 };
+#define DRV_SENSOR_PATH_MAX 128
 
+struct drv_sensor_bind_req {
+    char path[DRV_SENSOR_PATH_MAX];
+    uint64_t probe_offset;
+    uint32_t layout_profile;
+    uint32_t reserved;
+};
 /* Raw ioctl commands. */
+
+struct drv_sensor_write_req {
+    uint32_t gyro_x_bits;
+    uint32_t gyro_y_bits;
+    uint32_t enable;
+    uint32_t reserved;
+};
+
 enum drv_cmd {
 	DRV_CMD_READ_MEM_LINEAR = 0x0B,
 	DRV_CMD_WRITE_MEM_LINEAR = 0x0C,
@@ -50,6 +65,11 @@ enum drv_cmd {
 	DRV_CMD_HIDE_KGSL = 0x13,
 	DRV_CMD_MULTI_READ = 0x14,
 	DRV_CMD_DUMP_VMAS = 0x15,
+	/* pid == 100 binds a sensor uprobe; otherwise this updates gyro values. */
+    DRV_CMD_SENSOR_BIND = 0x140,
+
+/* Set gyro_x / gyro_y / enable. Payload is struct drv_sensor_write_req. */
+    DRV_CMD_SENSOR_WRITE = 0x141,
 	/* Exact argv[0] lookup using drv_find_pid_req. */
 	DRV_CMD_FIND_PID_BY_PACKAGE = 0x16,
 	/* Writes APGA keys to req.size (lo) and req.extra (hi). */
@@ -70,7 +90,7 @@ enum drv_cmd {
 	DRV_CMD_TOUCH_SLOT_LEGACY = 0x136,
 
 	/* pid == 100 binds a sensor uprobe; otherwise this updates gyro values. */
-	DRV_CMD_SENSOR_BIND = 0x140,
+
 
 	/* These values enter the lazy input initialization path. */
 	DRV_CMD_INPUT_RANGE_FIRST = 0x12D,
@@ -81,13 +101,14 @@ enum drv_cmd {
 	DRV_CMD_HWBP_SET_OVERRIDE = 0x42,
 	/* 0x43 was 280-byte GET_HITS; record now 800 bytes with FPSIMD, moved to 0x63. */
 	DRV_CMD_HWBP_GET_HITS_LEGACY = 0x43, /* rejects with -EPROTO; new number is 0x63 (gen 2) */
+	DRV_CMD_HWBP_SET_AIM_TARGETS = 0x64,
 	DRV_CMD_HWBP_CLEAR_ALL = 0x44,
 	DRV_CMD_HWBP_GET_CAPS = 0x45,
 	DRV_CMD_HWBP_SET_SAMPLE = 0x46,
 	DRV_CMD_HWBP_SET_CONDITION = 0x47,
 	DRV_CMD_HWBP_RANGE_FIRST = DRV_CMD_HWBP_INSTALL,
+	DRV_CMD_HWBP_EXT_RANGE_LAST = DRV_CMD_HWBP_SET_AIM_TARGETS,
 	DRV_CMD_HWBP_RANGE_LAST = DRV_CMD_HWBP_SET_CONDITION,
-
 	DRV_CMD_PTE_HOOK_INSTALL = 0x48,
 	DRV_CMD_PTE_HOOK_REMOVE = 0x49,
 	DRV_CMD_PTE_HOOK_CLEAR_ALL = 0x4A,
@@ -100,7 +121,6 @@ enum drv_cmd {
 	DRV_CMD_HWBP_TRANSLATE_BAIT = 0x62,
 	DRV_CMD_HWBP_GET_HITS = 0x63, /* 800-byte hit records, ABI gen 2 */
 	DRV_CMD_HWBP_EXT_RANGE_FIRST = DRV_CMD_HWBP_SET_BYPASS_PID,
-	DRV_CMD_HWBP_EXT_RANGE_LAST = DRV_CMD_HWBP_GET_HITS,
 
 	/* PID concealment (up to DIRENT_HIDE_MAX_PIDS slots; see dirent_hide.h). */
 	DRV_CMD_HIDE_PID_ADD = 0x50,
@@ -287,7 +307,31 @@ struct drv_hwbp_bait_req {
 	__u64 addr; /* user-supplied "bait" address */
 	__u64 real_addr; /* [out] translated address (equal to input if no translation) */
 };
+#define DRV_HWBP_AIM_MAX_TARGETS 64u
 
+/* One target entry pushed by userspace. Kernel reads pawn_pos[xyz] fresh
+ * at the moment of the shot, adds aim_offset[xyz], then normalizes
+ * (aim - muzzle) where muzzle is read from the HWBP-captured FP state. */
+struct drv_hwbp_aim_target {
+	__u64 pawn_addr;      /* userspace VA of the pawn */
+	__u32 pos_x_off;      /* offset of float pos_x within pawn */
+	__u32 pos_y_off;
+	__u32 pos_z_off;
+	__u32 aim_x_bits;     /* float bits added to pos_x (body height / lead) */
+	__u32 aim_y_bits;
+	__u32 aim_z_bits;
+};
+
+struct drv_hwbp_set_aim_req {
+	__s32 pid;
+	__u32 count;             /* 0 == disable, otherwise 1..MAX */
+	__u64 hwbp_addr;         /* 0 = apply to every owned tracker on pid+fd */
+	__u32 direction_reg;     /* V-index for dir_x; V, V+1, V+2 (default 3) */
+	__u32 muzzle_reg;        /* V-index for muzzle_x; V, V+1, V+2 (default 0) */
+	__u32 enabled;
+	__u32 _pad;
+	struct drv_hwbp_aim_target targets[DRV_HWBP_AIM_MAX_TARGETS];
+};
 /* AArch64 user-code return-stub ABI. TRAMPOLINE is reserved for v2. */
 enum drv_pte_hook_kind {
 	DRV_PTE_HOOK_CONST_U64 = 0,

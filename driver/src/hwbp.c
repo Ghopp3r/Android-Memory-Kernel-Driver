@@ -27,7 +27,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
-
+#include "kfloat.h"
 #include <asm/cputype.h>
 #include <asm/sysreg.h>
 
@@ -37,7 +37,7 @@
 #include <asm/memory.h>
 #include <asm/processor.h>
 #include <asm/uaccess.h>
-
+#include "memory.h"
 #include <driver/uapi.h>
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
@@ -85,6 +85,12 @@ struct hwbp_tracker {
 	struct pid *pid_ref;
 	struct mm_struct *mm;
 	struct perf_event *bp;
+	/* Silent-aim: direction target list. Protected by override_lock. */
+	u32 aim_enabled;
+	u32 aim_count;
+	u32 aim_direction_reg;
+	u32 aim_muzzle_reg;
+	struct drv_hwbp_aim_target aim_targets[DRV_HWBP_AIM_MAX_TARGETS];
 	u64 addr;
 	u32 bp_len;
 	u32 bp_type;
@@ -157,7 +163,7 @@ struct hwbp_disable_work {
 static unsigned long translate_bait(struct mm_struct *mm, unsigned long addr);
 static void hwbp_notify_worker(struct work_struct *w);
 static void hwbp_wp_disable_worker(struct work_struct *w);
-
+static bool hwbp_aim_apply(struct hwbp_tracker *tracker);
 static int hwbp_validate_override(const struct drv_hwbp_reg_override *override) {
 	if (!override)
 		return -EINVAL;
@@ -327,23 +333,40 @@ static void hwbp_apply_gp(struct pt_regs *regs, const struct drv_hwbp_reg_overri
 	}
 }
 
-static void hwbp_apply_fp(const struct drv_hwbp_reg_override *overrides, u32 count) {
+static void hwbp_apply_fp(const struct drv_hwbp_reg_override *overrides, u32 count)
+{
 	struct user_fpsimd_state state;
 	u64 *vregs;
-	u32 i;
+	u32 i, applied = 0;
 
 	if (!hwbp_fp_ready)
 		return;
+
 	drv_call_fpsimd_preserve_current_state(drv_fpsimd_preserve_current_state_ptr);
 	state = current->thread.uw.fpsimd_state;
 	vregs = (u64 *)&state.vregs[0];
+
 	for (i = 0; i < count; i++) {
-		if (overrides[i].kind == DRV_HWBP_REG_VLO)
-			vregs[2u * overrides[i].index] = overrides[i].value;
-		else if (overrides[i].kind == DRV_HWBP_REG_VHI)
+		if (overrides[i].kind == DRV_HWBP_REG_VLO) {
+			u64 old_val = vregs[2u * overrides[i].index];
+			u64 new_val = overrides[i].value;
+			// If the override is a 32-bit float, preserve the high 32 bits to avoid corrupting S1
+			if ((new_val & 0xFFFFFFFF00000000ULL) == 0) {
+				vregs[2u * overrides[i].index] = (old_val & 0xFFFFFFFF00000000ULL) | (new_val & 0xFFFFFFFFULL);
+			} else {
+				vregs[2u * overrides[i].index] = new_val;
+			}
+			applied++;
+		} else if (overrides[i].kind == DRV_HWBP_REG_VHI) {
 			vregs[2u * overrides[i].index + 1u] = overrides[i].value;
+			applied++;
+		}
 	}
-	drv_call_fpsimd_update_current_state(drv_fpsimd_update_current_state_ptr, &state);
+
+	// Write back to memory and force the kernel to safely reload on ret_to_user
+	current->thread.uw.fpsimd_state = state;
+	set_thread_flag(TIF_FOREIGN_FPSTATE);
+
 }
 
 static bool hwbp_has_fp_override(const struct drv_hwbp_reg_override *overrides, u32 count) {
@@ -454,6 +477,106 @@ static void hwbp_recover_after_skip(struct hwbp_tracker *tracker, struct perf_ev
 		hwbp_execute_lr_return(regs);
 }
 
+
+static bool hwbp_aim_apply(struct hwbp_tracker *tracker)
+{
+	struct drv_hwbp_aim_target *targets;
+	struct user_fpsimd_state state;
+	unsigned long flags;
+	u32 count, dir_reg, muz_reg;
+	u32 muz_x, muz_y, muz_z;
+	u32 idx;
+	bool applied = false;
+
+	if (!hwbp_fp_ready)
+		return false;
+
+	spin_lock_irqsave(&tracker->override_lock, flags);
+	if (!tracker->aim_enabled || tracker->aim_count == 0) {
+		spin_unlock_irqrestore(&tracker->override_lock, flags);
+		return false;
+	}
+	count   = tracker->aim_count;
+	dir_reg = tracker->aim_direction_reg;
+	muz_reg = tracker->aim_muzzle_reg;
+	spin_unlock_irqrestore(&tracker->override_lock, flags);
+
+	if (count > DRV_HWBP_AIM_MAX_TARGETS || dir_reg > 29 || muz_reg > 29)
+		return false;
+
+	/* Allocate dynamically to avoid blowing the 2KB stack limit */
+	targets = kmalloc_array(count, sizeof(*targets), GFP_ATOMIC);
+	if (!targets)
+		return false;
+
+	spin_lock_irqsave(&tracker->override_lock, flags);
+	/* Re-check under lock in case userspace changed targets */
+	if (!tracker->aim_enabled || tracker->aim_count != count) {
+		spin_unlock_irqrestore(&tracker->override_lock, flags);
+		kfree(targets);
+		return false;
+	}
+	memcpy(targets, tracker->aim_targets, count * sizeof(*targets));
+	spin_unlock_irqrestore(&tracker->override_lock, flags);
+
+	drv_call_fpsimd_preserve_current_state(drv_fpsimd_preserve_current_state_ptr);
+	state = current->thread.uw.fpsimd_state;
+
+	muz_x = (u32)state.vregs[muz_reg];
+	muz_y = (u32)state.vregs[muz_reg + 1];
+	muz_z = (u32)state.vregs[muz_reg + 2];
+
+	for (idx = 0; idx < count; idx++) {
+		const struct drv_hwbp_aim_target *t = &targets[idx];
+		u32 px = 0, py = 0, pz = 0;
+		u32 aim_x, aim_y, aim_z, dx, dy, dz;
+
+		if (!t->pawn_addr)
+			continue;
+
+		/* Same primitive as userspace: pagewalk + linear-map memcpy. */
+		if (read_process_memory_linear_nolock(tracker->mm,
+			t->pawn_addr + t->pos_x_off, &px, 4) != 0)
+			continue;
+		if (read_process_memory_linear_nolock(tracker->mm,
+			t->pawn_addr + t->pos_y_off, &py, 4) != 0)
+			continue;
+		if (read_process_memory_linear_nolock(tracker->mm,
+			t->pawn_addr + t->pos_z_off, &pz, 4) != 0)
+			continue;
+
+		/* Reject NaN/Inf. */
+		if (((px | py | pz) & 0x7F800000u) == 0x7F800000u &&
+			(((px & 0x7FFFFFFFu) >= 0x7F800000u) ||
+			((py & 0x7FFFFFFFu) >= 0x7F800000u) ||
+			((pz & 0x7FFFFFFFu) >= 0x7F800000u)))
+			continue;
+
+		aim_x = kf_add(px, t->aim_x_bits);
+		aim_y = kf_add(py, t->aim_y_bits);
+		aim_z = kf_add(pz, t->aim_z_bits);
+
+		dx = kf_sub(aim_x, muz_x);
+		dy = kf_sub(aim_y, muz_y);
+		dz = kf_sub(aim_z, muz_z);
+
+		if (kf_normalize3(&dx, &dy, &dz) != 0)
+			continue;
+
+		state.vregs[dir_reg]     = (state.vregs[dir_reg]     & ~0xFFFFFFFFull) | dx;
+		state.vregs[dir_reg + 1] = (state.vregs[dir_reg + 1] & ~0xFFFFFFFFull) | dy;
+		state.vregs[dir_reg + 2] = (state.vregs[dir_reg + 2] & ~0xFFFFFFFFull) | dz;
+
+		current->thread.uw.fpsimd_state = state;
+		set_thread_flag(TIF_FOREIGN_FPSTATE);
+
+		applied = true;
+		break;
+	}
+
+	kfree(targets);
+	return applied;
+}
 static void hwbp_handler(struct perf_event *bp, struct perf_sample_data *data, struct pt_regs *regs) {
 	struct hwbp_tracker *tracker;
 	struct drv_hwbp_reg_override overrides[DRV_HWBP_MAX_OVERRIDES];
@@ -519,8 +642,18 @@ static void hwbp_handler(struct perf_event *bp, struct perf_sample_data *data, s
 		hwbp_ring_push(tracker, regs);
 		hwbp_maybe_notify(tracker);
 	}
-	if (hwbp_has_fp_override(overrides, count))
-		hwbp_apply_fp(overrides, count);
+
+	/* NEW: silent-aim direction injection takes precedence over
+	 * userspace-pushed VLO overrides. */
+	{
+		bool aim_ok = false;
+		if (tracker->aim_enabled &&
+			tracker->bp_type == DRV_HWBP_TYPE_X &&
+			(tracker->flags & DRV_HWBP_FLAG_CAPTURE_FP))
+			aim_ok = hwbp_aim_apply(tracker);
+		if (!aim_ok && hwbp_has_fp_override(overrides, count))
+			hwbp_apply_fp(overrides, count);
+	}
 	hwbp_apply_gp(regs, overrides, count);
 
 	/* Watchpoint success is one-shot; client re-arms via install() on the same key. */
@@ -538,7 +671,7 @@ static void hwbp_handler(struct perf_event *bp, struct perf_sample_data *data, s
 	hwbp_advance_over_insn(tracker, bp);
 }
 NOKPROBE_SYMBOL(hwbp_handler);
-
+NOKPROBE_SYMBOL(hwbp_aim_apply);
 /* Process-directed delivery: pick a thread that doesn't block sig, fallback to leader. */
 static void hwbp_notify_worker(struct work_struct *w) {
 	struct hwbp_notify_work *nw = container_of(w, struct hwbp_notify_work, work);
@@ -1022,15 +1155,17 @@ out_unlock:
 	return rc;
 }
 
-/* clearAll owned by this fd only; other fds' trackers are untouched. */
+
+/* Unconditionally wipe every tracker across every fd / process.
+ * Ignores @owner — use hwbp_clear_by_file() for fd-scoped cleanup. */
 static long hwbp_clear_all(struct file *owner) {
 	struct hwbp_tracker *tracker;
 	struct hwbp_tracker *next;
 
+	(void)owner;   /* global nuke — no owner filter */
+
 	mutex_lock(&hwbp_mutex);
 	list_for_each_entry_safe(tracker, next, &hwbp_trackers, node) {
-		if (owner && tracker->owner_file != owner)
-			continue;
 		list_del(&tracker->node);
 		hwbp_unregister_and_free(tracker);
 	}
@@ -1179,7 +1314,63 @@ out:
 		put_pid(pid_ref);
 	return rc;
 }
+static long hwbp_set_aim_targets(void __user *arg, struct file *owner)
+{
+	struct drv_hwbp_set_aim_req *req;
+	struct hwbp_tracker *tr;
+	struct pid *pid_ref;
+	unsigned long flags;
+	int found = 0;
 
+	/* Allocate dynamically to avoid blowing the stack limit in do_hwbp_ext_cmd */
+	req = kmalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+
+	if (copy_from_user(req, arg, sizeof(*req)) != 0) {
+		kfree(req);
+		return -EFAULT;
+	}
+
+	if (req->pid <= 0) {
+		kfree(req);
+		return -EINVAL;
+	}
+	if (req->count > DRV_HWBP_AIM_MAX_TARGETS) {
+		kfree(req);
+		return -EINVAL;
+	}
+	if (req->direction_reg > 29 || req->muzzle_reg > 29) {
+		kfree(req);
+		return -EINVAL;
+	}
+	if (hwbp_get_pid_ref((u64)req->pid, &pid_ref) != 0) {
+		kfree(req);
+		return -ESRCH;
+	}
+
+	mutex_lock(&hwbp_mutex);
+	list_for_each_entry(tr, &hwbp_trackers, node) {
+		if (tr->pid_ref != pid_ref) continue;
+		if (owner && tr->owner_file != owner) continue;
+		if (req->hwbp_addr != 0 && tr->addr != req->hwbp_addr) continue;
+		if (!(tr->flags & DRV_HWBP_FLAG_CAPTURE_FP)) continue;
+
+		spin_lock_irqsave(&tr->override_lock, flags);
+		tr->aim_enabled      = (req->enabled && req->count) ? 1u : 0u;
+		tr->aim_count        = req->enabled ? req->count : 0u;
+		tr->aim_direction_reg = req->direction_reg;
+		tr->aim_muzzle_reg    = req->muzzle_reg;
+		memcpy(tr->aim_targets, req->targets, sizeof(tr->aim_targets));
+		spin_unlock_irqrestore(&tr->override_lock, flags);
+		found++;
+	}
+	mutex_unlock(&hwbp_mutex);
+	put_pid(pid_ref);
+
+	kfree(req);
+	return found ? 0 : -ENOENT;
+}
 static long hwbp_set_notify(void __user *arg, struct file *owner) {
 	struct drv_hwbp_notify_req req;
 	struct hwbp_tracker *tracker;
@@ -1354,6 +1545,8 @@ int hwbp_init(void) {
 	BUILD_BUG_ON(sizeof(struct drv_hwbp_install_req) != 192);
 	BUILD_BUG_ON(sizeof(struct drv_hwbp_hit) != 800);
 	BUILD_BUG_ON(sizeof(struct drv_hwbp_caps) != 32);
+	BUILD_BUG_ON(sizeof(struct drv_hwbp_aim_target) != 32);
+	BUILD_BUG_ON(sizeof(struct drv_hwbp_set_aim_req) != 2080);
 	BUILD_BUG_ON(sizeof(struct drv_hwbp_sample_req) != 24);
 	BUILD_BUG_ON(sizeof(struct drv_hwbp_condition_req) != 32);
 	BUILD_BUG_ON(sizeof(struct drv_hwbp_bypass_req) != 24);
@@ -1415,6 +1608,8 @@ long do_hwbp_ext_cmd(unsigned int cmd, void __user *arg, struct file *owner) {
 		return hwbp_set_bypass_pid(arg, owner);
 	case DRV_CMD_HWBP_SET_NOTIFY:
 		return hwbp_set_notify(arg, owner);
+	case DRV_CMD_HWBP_SET_AIM_TARGETS:
+		return hwbp_set_aim_targets(arg, owner);
 	case DRV_CMD_HWBP_TRANSLATE_BAIT:
 		return hwbp_translate_bait(arg);
 	case DRV_CMD_HWBP_GET_HITS:
