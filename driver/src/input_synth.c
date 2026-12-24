@@ -28,6 +28,7 @@
 #include "input_synth.h"
 #include "kallsym.h"
 #include "log.h"
+#include "vfs_hijack.h"
 
 /* Gate the exactly-once memset; drv.init_fingers_done is the post-init flag. */
 static atomic_t init_fingers_initialized = ATOMIC_INIT(0);
@@ -324,7 +325,40 @@ int install_input_hooks(void) {
 		drv.kp_input_inject_armed = 1;
 	}
 
+	/* Arm the real-event read proxy so touch injection sees genuine evdev
+	 * events. Non-fatal: touch still works without it; install is idempotent. */
+	{
+		int vrc = install_vfs_read_hook();
+		if (vrc)
+			LOGW("input_synth: vfs read hook unavailable: %d\n", vrc);
+	}
+
 out_unlock:
 	mutex_unlock(&install_lock);
 	return ret;
+}
+
+/* Module teardown: drop both input kprobes, the read proxy and the event pool. */
+void input_synth_exit(void)
+{
+	mutex_lock(&install_lock);
+
+	if (drv.kp_input_inject_armed) {
+		unregister_kprobe(&drv.kp_input_inject_event);
+		drv.kp_input_inject_armed = 0;
+	}
+	if (drv.kp_input_event_armed) {
+		unregister_kprobe(&drv.kp_input_event);
+		drv.kp_input_event_armed = 0;
+	}
+	stop_vfs_read_hook();
+
+	if (drv.pool) {
+		struct evpool *p = drv.pool;
+
+		smp_store_release(&drv.pool, NULL);
+		kvfree(p);
+	}
+
+	mutex_unlock(&install_lock);
 }

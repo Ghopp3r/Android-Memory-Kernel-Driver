@@ -5,6 +5,7 @@
 #include <linux/kernel.h>
 #include <linux/types.h>
 #include <linux/version.h>
+#include <linux/string.h>
 
 #include <driver/types.h>
 
@@ -491,7 +492,14 @@ static void hook_engine_patch_window(u64 dst, u32 *insns, int cnt) {
 		return;
 	}
 
-	(void)write_ro_memory(dst, insns, (u64)cnt * 4u);
+	{
+		u64 end = dst + (u64)cnt * 4u;
+		u64 wrote = write_ro_memory(dst, insns, (u64)cnt * 4u);
+
+		if (wrote != end)
+			LOGE("hook_engine_patch_window: write_ro_memory stopped at %llx (want %llx)\n",
+			     (unsigned long long)wrote, (unsigned long long)end);
+	}
 	if (drv_caches_clean_inval_pou_ptr)
 		drv_call_caches_clean_inval_pou(drv_caches_clean_inval_pou_ptr, dst, dst + (u64)cnt * 4u);
 	else {
@@ -502,7 +510,36 @@ static void hook_engine_patch_window(u64 dst, u32 *insns, int cnt) {
 	}
 }
 
+/* Materialise the relocated original prologue into the trampoline buffer.
+ * hook_prepare() only fills hook->relo_insts[]; without this copy the
+ * trampoline page stays zeroed and any call through orig_* jumps to 0.
+ */
+static void hook_engine_write_relo(hook_t *hook) {
+	u32 bytes;
+
+	if (!hook->relo_addr || !hook->relo_insts_num)
+		return;
+
+	bytes = (u32)hook->relo_insts_num * 4u;
+	hook_engine_resolve_symbols();
+
+	memcpy((void *)(uintptr_t)hook->relo_addr, hook->relo_insts, bytes);
+
+	/* Flush I-cache for the trampoline page before it is ever executed. */
+	if (drv_caches_clean_inval_pou_ptr)
+		drv_call_caches_clean_inval_pou(drv_caches_clean_inval_pou_ptr,
+						hook->relo_addr,
+						hook->relo_addr + bytes);
+	else {
+		asm volatile("dsb ish" ::: "memory");
+		asm volatile("ic ialluis" ::: "memory");
+		asm volatile("dsb ish" ::: "memory");
+		asm volatile("isb" ::: "memory");
+	}
+}
+
 void hook_install(hook_t *hook) {
+	hook_engine_write_relo(hook);
 	hook_engine_patch_window(hook->origin_addr, hook->tramp_insts, hook->tramp_insts_num);
 }
 

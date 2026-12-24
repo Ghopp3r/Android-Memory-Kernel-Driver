@@ -113,6 +113,10 @@ enum drv_cmd {
 	DRV_CMD_HIDE_NAME_CLEAR = 0x56,
 	DRV_CMD_HIDE_PID_RANGE_FIRST = DRV_CMD_HIDE_PID_ADD,
 	DRV_CMD_HIDE_PID_RANGE_LAST = DRV_CMD_HIDE_NAME_CLEAR,
+
+	/* Teardown: undo every hook/kprobe and restore the module to a state
+	 * where rmmod works. Ordering: must be the last thing the client does. */
+	DRV_CMD_SHUTDOWN = 0x57,
 };
 
 /* Exact full argv[0] lookup request. flags is reserved and pid receives the target TGID. */

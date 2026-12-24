@@ -49,6 +49,7 @@
 #include "user_hook.h"
 
 static long dispatch_ioctl_unlocked(struct file *filp, unsigned int cmd, unsigned long arg);
+static long do_shutdown_cmd(void);
 
 typedef int (*task_work_add_fn_t)(struct task_struct *task, struct callback_head *work, enum task_work_notify_mode notify);
 static task_work_add_fn_t task_work_add_ptr;
@@ -513,7 +514,8 @@ static long do_input_cmd(unsigned int cmd, void __user *arg) {
 			touch_down((int)t.slot_id, (int)t.x, (int)t.y, (int)t.pressure);
 			/* binary stamps the extra HIDWORD(== struct's last u32) to 1 as success flag before echo */
 			t.pressure = 1;
-			(void)copy_to_user(arg, &t, sizeof(t));
+			if (copy_to_user(arg, &t, sizeof(t)) != 0)
+				return -EFAULT;
 			return 0;
 		case DRV_CMD_TOUCH_UP:
 			if (copy_from_user(&t, arg, sizeof(t)) != 0)
@@ -599,8 +601,19 @@ static long dispatch_ioctl_unlocked(struct file *filp, unsigned int cmd, unsigne
 	if (cmd >= DRV_CMD_HIDE_PID_RANGE_FIRST && cmd <= DRV_CMD_HIDE_PID_RANGE_LAST)
 		return do_dirent_hide_cmd(cmd, uarg);
 
+	if (cmd == DRV_CMD_SHUTDOWN)
+		return do_shutdown_cmd();
+
 	/* DEVIATION: binary's outer guard is `cmd-11 <= 0x58` so cmds in [0x16, 0x63] also copy_from_user 0x28 bytes then return 0 via the jump-table default. We return -ENOTTY for any cmd not matching a known range — a documented behavioural delta. */
 	return -ENOTTY;
+}
+
+static long do_shutdown_cmd(void)
+{
+	extern void drv_teardown(void);
+
+	drv_teardown();
+	return 0;
 }
 
 long dispatch_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {

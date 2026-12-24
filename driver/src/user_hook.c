@@ -499,3 +499,11 @@ int user_hook_init(void) {
 	user_hook_ready = true;
 	return 0;
 }
+
+/* Module teardown: restore every hooked user page before the module text goes away. */
+void user_hook_exit(void)
+{
+	if (user_hook_ready)
+		(void)do_clear_all();
+	user_hook_ready = false;
+}

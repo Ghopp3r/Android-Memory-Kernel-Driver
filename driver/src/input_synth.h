@@ -26,5 +26,6 @@ void touch_move(int slot, int x, int y);
 void touch_up(int slot);
 
 int install_input_hooks(void);
+void input_synth_exit(void);
 
 #endif /* DRIVER_INPUT_SYNTH_H */

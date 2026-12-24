@@ -234,6 +234,28 @@ int dirent_hide_init(void) {
 	return 0;
 }
 
+/* Module teardown: drop the shared filldir64 kprobe and both hide sets. */
+void dirent_hide_exit(void)
+{
+	unsigned long flags;
+
+	mutex_lock(&kp_lock);
+	if (kp_registered) {
+		unregister_kprobe(&filldir_kp);
+		memset(&filldir_kp, 0, sizeof(filldir_kp));
+		kp_registered = false;
+	}
+	mutex_unlock(&kp_lock);
+
+	raw_spin_lock_irqsave(&hidden_pids_lock, flags);
+	memset(hidden_pids, 0, sizeof(hidden_pids));
+	raw_spin_unlock_irqrestore(&hidden_pids_lock, flags);
+
+	raw_spin_lock_irqsave(&hidden_names_lock, flags);
+	memset(hidden_names, 0, sizeof(hidden_names));
+	raw_spin_unlock_irqrestore(&hidden_names_lock, flags);
+}
+
 int dirent_hide_pid_add(pid_t pid) {
 	unsigned long flags;
 	int free_slot = -1;

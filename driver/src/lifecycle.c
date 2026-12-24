@@ -34,7 +34,10 @@
 #include "memory.h"
 #include "module_hide.h"
 #include "stealth.h"
+#include "trace_hook.h"
 #include "user_hook.h"
+#include "input_synth.h"
+#include "harvest.h"
 
 struct drv_state drv;
 
@@ -147,6 +150,7 @@ int __init init_driver(void) {
 	if (user_hook_init()) LOGN("pte-hook commands disabled\n");
 	if (dirent_hide_init()) LOGN("dirent_hide commands disabled\n");
 	if (kgsl_stealth_arm()) LOGN("kgsl proactive stealth disabled\n");
+	if (trace_hook_init()) LOGN("trace_hook disabled\n");
 
 	ret = register_kprobe(&reboot_kp);
 	if (ret < 0) { LOGE("register_kprobe (__arm64_sys_reboot) failed: %d\n", ret); return ret; }
@@ -163,6 +167,69 @@ int __init init_driver(void) {
 }
 
 module_init(init_driver);
+
+#if KCFG_HIDE_SELF_MODULE
+/* Undo conceal_module(): put the module back on the module list and re-create
+ * its sysfs node, so rmmod can find it again. Only safe from module_exit.
+ *
+ * The module list head is a static symbol (not exported), so resolve it via
+ * kallsyms instead of declaring it extern.
+ */
+static void reveal_module(void) {
+	struct module *mod = THIS_MODULE;
+	const char name[] = KCFG_DRIVER_NAME;
+	struct list_head *modules = NULL;
+	size_t nlen = sizeof(name) - 1u;
+
+	modules = (struct list_head *)kallsym_lookup("modules");
+	if (!modules)
+		return;
+
+	if (nlen >= sizeof(mod->name))
+		nlen = sizeof(mod->name) - 1u;
+	memset(mod->name, 0, sizeof(mod->name));
+	memcpy(mod->name, name, nlen);
+
+	/* Put back on the global list (mod->list was list_del'd in conceal). */
+	if (list_empty(&mod->list))
+		list_add(&mod->list, modules);
+}
+#endif
+
+/* Shared teardown: called from DRV_CMD_SHUTDOWN (userspace asks us to become
+ * unloadable) and from exit_driver. Every step is idempotent, so running it
+ * twice is harmless.
+ */
+static bool g_teardown_done;
+
+void drv_teardown(void)
+{
+	if (g_teardown_done)
+		return;
+	g_teardown_done = true;
+
+	LOGI("driver_teardown\n");
+
+	trace_hook_exit();
+	input_synth_exit();
+	dirent_hide_exit();
+	hwbp_exit();
+	user_hook_exit();
+	uninstall_harvest_hooks();
+	module_hide_disarm();
+
+	unregister_kprobe(&reboot_kp);
+
+#if KCFG_HIDE_SELF_MODULE
+	reveal_module();
+#endif
+}
+
+void __exit exit_driver(void) {
+	drv_teardown();
+}
+
+module_exit(exit_driver);
 
 /* Decoy modinfo tag — expands to a string only, no runtime effect. */
 MODULE_LICENSE("GPL");
