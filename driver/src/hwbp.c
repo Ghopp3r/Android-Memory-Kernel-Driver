@@ -1055,6 +1055,13 @@ void hwbp_clear_by_file(struct file *f) {
 	mutex_unlock(&hwbp_mutex);
 }
 
+/* Module teardown: release every hardware slot regardless of owning fd. */
+void hwbp_exit(void)
+{
+	(void)hwbp_clear_all(NULL);
+	hwbp_ready = false;
+}
+
 static long hwbp_get_caps(void __user *arg) {
 	struct drv_hwbp_caps caps;
 	memset(&caps, 0, sizeof(caps));

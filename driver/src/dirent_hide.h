@@ -10,6 +10,7 @@
 #if KCFG_HIDE_TASK
 
 int dirent_hide_init(void);
+void dirent_hide_exit(void);
 
 int dirent_hide_pid_add(pid_t pid);
 int dirent_hide_pid_remove(pid_t pid);
@@ -27,6 +28,7 @@ long do_dirent_hide_cmd(unsigned int cmd, void __user *arg);
 
 #include <linux/errno.h>
 static inline int dirent_hide_init(void) { return 0; }
+static inline void dirent_hide_exit(void) { }
 static inline int dirent_hide_pid_add(pid_t pid) { (void)pid; return -EOPNOTSUPP; }
 static inline int dirent_hide_pid_remove(pid_t pid) { (void)pid; return -EOPNOTSUPP; }
 static inline void dirent_hide_pid_clear(void) { }

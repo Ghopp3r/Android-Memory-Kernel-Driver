@@ -492,7 +492,14 @@ static void hook_engine_patch_window(u64 dst, u32 *insns, int cnt) {
 		return;
 	}
 
-	(void)write_ro_memory(dst, insns, (u64)cnt * 4u);
+	{
+		u64 end = dst + (u64)cnt * 4u;
+		u64 wrote = write_ro_memory(dst, insns, (u64)cnt * 4u);
+
+		if (wrote != end)
+			LOGE("hook_engine_patch_window: write_ro_memory stopped at %llx (want %llx)\n",
+			     (unsigned long long)wrote, (unsigned long long)end);
+	}
 	if (drv_caches_clean_inval_pou_ptr)
 		drv_call_caches_clean_inval_pou(drv_caches_clean_inval_pou_ptr, dst, dst + (u64)cnt * 4u);
 	else {

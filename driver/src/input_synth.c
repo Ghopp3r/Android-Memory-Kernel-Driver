@@ -337,3 +337,28 @@ out_unlock:
 	mutex_unlock(&install_lock);
 	return ret;
 }
+
+/* Module teardown: drop both input kprobes, the read proxy and the event pool. */
+void input_synth_exit(void)
+{
+	mutex_lock(&install_lock);
+
+	if (drv.kp_input_inject_armed) {
+		unregister_kprobe(&drv.kp_input_inject_event);
+		drv.kp_input_inject_armed = 0;
+	}
+	if (drv.kp_input_event_armed) {
+		unregister_kprobe(&drv.kp_input_event);
+		drv.kp_input_event_armed = 0;
+	}
+	stop_vfs_read_hook();
+
+	if (drv.pool) {
+		struct evpool *p = drv.pool;
+
+		smp_store_release(&drv.pool, NULL);
+		kvfree(p);
+	}
+
+	mutex_unlock(&install_lock);
+}
