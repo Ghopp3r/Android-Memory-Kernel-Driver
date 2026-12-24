@@ -58,6 +58,11 @@ static struct kprobe vfs_read_kp = {
 
 static struct file_operations fops_proxy;
 
+/* Saved f_op of the file we swapped, so stop_vfs_read_hook can put it back.
+ * Without this the fd keeps pointing at fops_proxy after the module is gone. */
+static struct file *hijacked_file;
+static const struct file_operations *saved_fops;
+
 static ssize_t(*orig_read)(struct file *, char __user *, size_t, loff_t *);
 
 static struct work_struct stop_vfs_read_work;
@@ -178,6 +183,10 @@ static void install_fops_proxy(struct file *file) {
 	orig_read = real_fops->read;
 	if (orig_read)
 		fops_proxy.read = read_proxy;
+
+	/* Remember the file + its original ops so teardown can restore it. */
+	hijacked_file = file;
+	saved_fops = real_fops;
 
 	file->f_op = &fops_proxy;
 }
@@ -383,12 +392,22 @@ out_put:
 	return 0;
 }
 
+/* Put file->f_op back to what it was before we swapped it. Safe to call twice. */
+static void restore_fops_proxy(void)
+{
+	if (hijacked_file && saved_fops)
+		WRITE_ONCE(hijacked_file->f_op, saved_fops);
+	hijacked_file = NULL;
+	saved_fops = NULL;
+}
+
 void do_stop_vfs_read_hook(struct work_struct *work) {
 	(void)work;
 	if (vfs_read_kp_armed) {
 		unregister_kprobe(&vfs_read_kp);
 		vfs_read_kp_armed = false;
 	}
+	restore_fops_proxy();
 }
 
 ssize_t read_proxy(struct file *file, char __user *buf, size_t count, loff_t *ppos) {
@@ -466,4 +485,5 @@ void stop_vfs_read_hook(void) {
 		unregister_kprobe(&vfs_read_kp);
 		vfs_read_kp_armed = false;
 	}
+	restore_fops_proxy();
 }
