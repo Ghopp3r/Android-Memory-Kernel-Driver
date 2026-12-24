@@ -513,7 +513,8 @@ static long do_input_cmd(unsigned int cmd, void __user *arg) {
 			touch_down((int)t.slot_id, (int)t.x, (int)t.y, (int)t.pressure);
 			/* binary stamps the extra HIDWORD(== struct's last u32) to 1 as success flag before echo */
 			t.pressure = 1;
-			(void)copy_to_user(arg, &t, sizeof(t));
+			if (copy_to_user(arg, &t, sizeof(t)) != 0)
+				return -EFAULT;
 			return 0;
 		case DRV_CMD_TOUCH_UP:
 			if (copy_from_user(&t, arg, sizeof(t)) != 0)

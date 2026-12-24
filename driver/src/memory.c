@@ -482,18 +482,27 @@ int multi_read_process_memory(struct mm_struct *target_mm, void __user *descs, u
 			size_t chunk = min_t(size_t, remain, PAGE_SIZE - off);
 
 			if (vaddr_to_phys(target_mm, src_va, &phys) != 0)
-				goto next;
+				goto fault;
 
 			/* Linear-map alias; +off is the actual source byte inside the page. */
 			lm_va = drv_lm_va_from_phys(phys);
 
-			(void)copy_to_user((void __user *)(uintptr_t)user_dst,
-			                   (const void *)(uintptr_t)lm_va + off, chunk);
-next:
+			if (copy_to_user((void __user *)(uintptr_t)user_dst,
+					 (const void *)(uintptr_t)lm_va + off, chunk) != 0)
+				goto fault;
+
 			remain -= chunk;
 			src_va += chunk;
 			user_dst += chunk;
 		}
+		continue;
+
+fault:
+		/* Report the failure instead of silently returning success with
+		 * partially zeroed destinations. */
+		mmap_read_unlock(target_mm);
+		kvfree(staging);
+		return -EFAULT;
 	}
 	mmap_read_unlock(target_mm);
 

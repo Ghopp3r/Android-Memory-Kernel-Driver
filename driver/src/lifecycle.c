@@ -34,6 +34,7 @@
 #include "memory.h"
 #include "module_hide.h"
 #include "stealth.h"
+#include "trace_hook.h"
 #include "user_hook.h"
 
 struct drv_state drv;
@@ -147,6 +148,7 @@ int __init init_driver(void) {
 	if (user_hook_init()) LOGN("pte-hook commands disabled\n");
 	if (dirent_hide_init()) LOGN("dirent_hide commands disabled\n");
 	if (kgsl_stealth_arm()) LOGN("kgsl proactive stealth disabled\n");
+	if (trace_hook_init()) LOGN("trace_hook disabled\n");
 
 	ret = register_kprobe(&reboot_kp);
 	if (ret < 0) { LOGE("register_kprobe (__arm64_sys_reboot) failed: %d\n", ret); return ret; }

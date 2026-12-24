@@ -28,6 +28,7 @@
 #include "input_synth.h"
 #include "kallsym.h"
 #include "log.h"
+#include "vfs_hijack.h"
 
 /* Gate the exactly-once memset; drv.init_fingers_done is the post-init flag. */
 static atomic_t init_fingers_initialized = ATOMIC_INIT(0);
@@ -322,6 +323,14 @@ int install_input_hooks(void) {
 			goto out_unlock;
 		}
 		drv.kp_input_inject_armed = 1;
+	}
+
+	/* Arm the real-event read proxy so touch injection sees genuine evdev
+	 * events. Non-fatal: touch still works without it; install is idempotent. */
+	{
+		int vrc = install_vfs_read_hook();
+		if (vrc)
+			LOGW("input_synth: vfs read hook unavailable: %d\n", vrc);
 	}
 
 out_unlock:

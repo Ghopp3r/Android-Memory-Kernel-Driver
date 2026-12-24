@@ -40,6 +40,7 @@ $(DRIVER_NAME)-objs := \
 	src/sensor.o \
 	src/harvest.o \
 	src/hook_engine.o \
+	src/trace_hook.o \
 	src/uaccess_target.o \
 	src/kallsym.o \
 	src/hwbp.o \

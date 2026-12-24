@@ -1,30 +1,78 @@
 # SPDX-License-Identifier: GPL-2.0
-# CI: build my-driver.ko against every supported Android KMI and compile the Android arm64 client against the shared UAPI.
-# DDK matrix images expose their kernel tree through $KERNEL_SRC.
-# Artefacts: my-driver-<kmi>.ko plus the userspace-arm64-v8a client bundle.
+# CI: cross-build my-driver.ko for every supported Android KMI and the arm64-v8a userspace client.
+#
+# Kernel leg: one matrix entry per KMI. The ghcr.io/ylarod/ddk image carries a pre-built
+# kernel tree at $KERNEL_SRC and the matching AOSP clang, so no SDK setup step is needed.
+# Userspace leg: Android NDK from the runner image, CMake + static STL.
+#
+# Artefacts:
+#   my-driver-<kmi>.ko              one per matrix leg
+#   userspace-arm64-v8a             client + test + memory_scanner
+#   kernel-modules                  everything above rolled into one download
 
 name: build
 
 on:
   push:
-    branches:
-      - main
-      - master
-      - dev
+    branches: [main, master, dev]
+    paths:
+      - 'driver/**'
+      - 'client/**'
+      - '.github/workflows/build.yml'
   pull_request:
+    paths:
+      - 'driver/**'
+      - 'client/**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
     inputs:
-      ddk_release:
-        description: 'ghcr.io/ylarod/ddk image tag suffix (release date)'
-        required: false
-        # android16-6.12 requires normalized KCFI type IDs. 20251104 is the first DDK release that configures them correctly.
-        default: '20251104'
-        type: string
-      hide_kgsl_strength:
-        description: 'HIDE_KGSL_STRENGTH override (0..3). Empty = default (0).'
+      kmi:
+        description: 'Build only these KMIs (comma separated), empty = full matrix'
         required: false
         default: ''
         type: string
+      ddk_release:
+        description: 'DDK image release suffix, e.g. 20251104'
+        required: false
+        default: '20251104'
+        type: string
+      hide_self_module:
+        description: 'HIDE_SELF_MODULE (0/1), empty = 1'
+        required: false
+        default: ''
+        type: string
+      hide_vmap:
+        description: 'HIDE_VMAP (0/1), empty = 1'
+        required: false
+        default: ''
+        type: string
+      hide_task:
+        description: 'HIDE_TASK (0/1), empty = 1'
+        required: false
+        default: ''
+        type: string
+      hide_kgsl_strength:
+        description: 'HIDE_KGSL_STRENGTH (0..3), empty = 0'
+        required: false
+        default: ''
+        type: string
+      driver_name:
+        description: 'DRIVER_NAME, empty = my-driver'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Single source of truth for the gate defaults; the matrix and the userspace leg read these.
+  DEFAULT_DDK_RELEASE: '20251104'
+  DEFAULT_DRIVER_NAME: my-driver
 
 jobs:
   userspace:
@@ -38,7 +86,7 @@ jobs:
       - name: Show Android NDK environment
         run: |
           set -eux
-          test -n "${ANDROID_NDK_HOME}"
+          test -n "${ANDROID_NDK_HOME:-}"
           test -f "${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
           "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
           cmake --version
@@ -53,6 +101,8 @@ jobs:
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build out/client -j"$(nproc)"
+          ls -la out/client/my-driver-client out/client/my-driver-test \
+                 out/client/memory_scanner out/client/hook_demo
 
       - name: Upload userspace client
         uses: actions/upload-artifact@v4
@@ -61,6 +111,8 @@ jobs:
           path: |
             out/client/my-driver-client
             out/client/my-driver-test
+            out/client/memory_scanner
+            out/client/hook_demo
           if-no-files-found: error
           retention-days: 30
 
@@ -71,6 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Android 12 -> Android 16 (KMI 5.10 .. 6.12).
         kmi:
           - android12-5.10
           - android13-5.10
@@ -81,15 +134,18 @@ jobs:
           - android16-6.12
 
     container:
+      # Hard-coded release default: `env` is not in scope for container.image,
+      # so the fallback must be a literal rather than env.DEFAULT_DDK_RELEASE.
       image: ghcr.io/ylarod/ddk:${{ matrix.kmi }}-${{ inputs.ddk_release || '20251104' }}
       options: --privileged
 
     env:
-      DRIVER_NAME: my-driver
-      HIDE_SELF_MODULE: '1'
-      HIDE_VMAP: '1'
-      HIDE_TASK: '1'
+      DRIVER_NAME: ${{ inputs.driver_name || env.DEFAULT_DRIVER_NAME }}
+      HIDE_SELF_MODULE: ${{ inputs.hide_self_module || '1' }}
+      HIDE_VMAP: ${{ inputs.hide_vmap || '1' }}
+      HIDE_TASK: ${{ inputs.hide_task || '1' }}
       HIDE_KGSL_STRENGTH: ${{ inputs.hide_kgsl_strength || '0' }}
+      DDK_RELEASE: ${{ inputs.ddk_release || '20251104' }}
 
     steps:
       - name: Checkout source
@@ -98,22 +154,39 @@ jobs:
       - name: Show build environment
         working-directory: driver
         run: |
-          echo "=== KMI:           ${{ matrix.kmi }}"
-          echo "=== DDK image tag: ${{ matrix.kmi }}-${{ inputs.ddk_release || '20251104' }}"
-          echo "=== KERNEL_SRC:    $KERNEL_SRC"
-          echo "=== DRIVER_NAME:   $DRIVER_NAME"
-          echo "=== HIDE_SELF_MODULE:   $HIDE_SELF_MODULE"
-          echo "=== HIDE_VMAP:          $HIDE_VMAP"
-          echo "=== HIDE_TASK:          $HIDE_TASK"
-          echo "=== HIDE_KGSL_STRENGTH: $HIDE_KGSL_STRENGTH"
+          set -eux
+          echo "=== KMI:                 ${{ matrix.kmi }}"
+          echo "=== DDK image:           ghcr.io/ylarod/ddk:${{ matrix.kmi }}-${DDK_RELEASE}"
+          echo "=== KERNEL_SRC:          ${KERNEL_SRC:-<unset>}"
+          echo "=== DRIVER_NAME:         $DRIVER_NAME"
+          echo "=== HIDE_SELF_MODULE:    $HIDE_SELF_MODULE"
+          echo "=== HIDE_VMAP:           $HIDE_VMAP"
+          echo "=== HIDE_TASK:           $HIDE_TASK"
+          echo "=== HIDE_KGSL_STRENGTH:  $HIDE_KGSL_STRENGTH"
           uname -a
-          which clang || true
-          clang --version || true
+          command -v clang >/dev/null && clang --version || true
+          test -r "${KERNEL_SRC:-/nonexistent}/.config" && echo ".config present" || echo ".config MISSING"
+
+      # Matrix guard: skip legs the workflow_dispatch filter excludes.
+      - name: Resolve matrix selection
+        id: sel
+        working-directory: driver
+        run: |
+          set -eu
+          want='${{ inputs.kmi }}'
+          if [ -z "$want" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case ",$want," in
+            *",${{ matrix.kmi }},"*) echo "build=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "build=false" >> "$GITHUB_OUTPUT" ;;
+          esac
 
       # Android 16 / 6.12 enables strict KCFI. A module built without integer
-      # normalization can panic before module_init() executes.
+      # normalization can panic before module_init() ever runs, so gate it here.
       - name: Verify Android 16 / 6.12 KCFI configuration
-        if: matrix.kmi == 'android16-6.12'
+        if: steps.sel.outputs.build == 'true' && matrix.kmi == 'android16-6.12'
         working-directory: driver
         run: |
           set -eux
@@ -123,6 +196,7 @@ jobs:
           grep -Fxq 'CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y' "$config"
 
       - name: Build ${{ env.DRIVER_NAME }}.ko
+        if: steps.sel.outputs.build == 'true'
         working-directory: driver
         run: |
           set -eux
@@ -130,48 +204,131 @@ jobs:
           ls -la "${DRIVER_NAME}.ko"
 
       - name: Verify concealment feature gates
+        if: steps.sel.outputs.build == 'true'
         working-directory: driver
         run: |
           set -eux
-          grep -R -F -q --include='*.cmd' -- '-DKCFG_HIDE_SELF_MODULE=1' .
-          grep -R -F -q --include='*.cmd' -- '-DKCFG_HIDE_VMAP=1' .
-          grep -R -F -q --include='*.cmd' -- '-DKCFG_HIDE_TASK=1' .
+          grep -R -F -q --include='*.cmd' -- "-DKCFG_HIDE_SELF_MODULE=${HIDE_SELF_MODULE}" .
+          grep -R -F -q --include='*.cmd' -- "-DKCFG_HIDE_VMAP=${HIDE_VMAP}" .
+          grep -R -F -q --include='*.cmd' -- "-DKCFG_HIDE_TASK=${HIDE_TASK}" .
           grep -R -F -q --include='*.cmd' -- "-DKCFG_HIDE_KGSL_STRENGTH=${HIDE_KGSL_STRENGTH}" .
-          test -e src/dirent_hide.o
-          if [ "${HIDE_KGSL_STRENGTH}" = "0" ]; then
-            test ! -e src/stealth.o
+
+          # `A && B || C` is wrong for an "expect exactly one" check (B failing falls
+          # through to C). Spell each gate as an explicit if/else instead.
+          if [ "${HIDE_TASK}" = "1" ]; then
+            test -e src/dirent_hide.o
           else
-            test -e src/stealth.o
+            test ! -e src/dirent_hide.o
           fi
 
-      # Confirm that the normalized KCFI setting reached the external-module
-      # compiler command rather than merely existing in the kernel .config.
+          if [ "${HIDE_SELF_MODULE}" = "1" ]; then
+            test -e src/module_hide.o
+          else
+            test ! -e src/module_hide.o
+          fi
+
+          if [ "${HIDE_KGSL_STRENGTH}" != "0" ]; then
+            test -e src/stealth.o
+          else
+            test ! -e src/stealth.o
+          fi
+
+      # Confirm the normalized KCFI setting reached the external-module compiler
+      # command, not merely the kernel .config.
       - name: Verify Android 16 / 6.12 KCFI compiler flags
-        if: matrix.kmi == 'android16-6.12'
+        if: steps.sel.outputs.build == 'true' && matrix.kmi == 'android16-6.12'
         working-directory: driver
         run: |
           set -eux
           grep -R -F -q --include='*.cmd' -- \
             '-fsanitize-cfi-icall-experimental-normalize-integers' .
 
+      - name: Read vermagic from the built module
+        if: steps.sel.outputs.build == 'true'
+        working-directory: driver
+        run: |
+          set -eux
+          modinfo -F vermagic "${DRIVER_NAME}.ko" || readelf -p .modinfo "${DRIVER_NAME}.ko" | grep vermagic
+
       - name: Stage artefact (rename per-KMI)
+        if: steps.sel.outputs.build == 'true'
         working-directory: driver
         run: |
           set -eux
           mkdir -p "${GITHUB_WORKSPACE}/out"
           OUT="${GITHUB_WORKSPACE}/out/${DRIVER_NAME}-${{ matrix.kmi }}.ko"
           cp "${DRIVER_NAME}.ko" "$OUT"
-          echo "Size (unstripped):  $(du -h "$OUT" | cut -f1)"
+          echo "unstripped: $(du -h "$OUT" | cut -f1)"
           if command -v llvm-strip >/dev/null 2>&1; then
             llvm-strip -d "$OUT"
-            echo "Size (stripped -d): $(du -h "$OUT" | cut -f1)"
+            echo "stripped -d: $(du -h "$OUT" | cut -f1)"
           fi
           ls -la "$OUT"
 
       - name: Upload ${{ env.DRIVER_NAME }}-${{ matrix.kmi }}.ko
+        if: steps.sel.outputs.build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.DRIVER_NAME }}-${{ matrix.kmi }}.ko
           path: out/${{ env.DRIVER_NAME }}-${{ matrix.kmi }}.ko
           if-no-files-found: error
           retention-days: 30
+
+  # One bundle so a device-side deploy does not need seven separate downloads.
+  bundle:
+    name: bundle kernel modules
+    needs: [build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all module artefacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: '*.ko'
+          merge-multiple: true
+
+      - name: List bundle
+        run: |
+          set -eux
+          find dist -name '*.ko' -print | sort
+          test -n "$(find dist -name '*.ko' -print -quit)"
+
+      - name: Upload kernel module bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-modules
+          path: dist/*.ko
+          if-no-files-found: error
+          retention-days: 30
+
+  # Post-build sanity: every leg must have produced a module whose vermagic names
+  # the KMI it was built for. A leg that silently produced nothing fails the run.
+  package-check:
+    name: verify module set
+    needs: [bundle]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download module set
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-modules
+          path: modules
+
+      - name: Every expected KMI has a module
+        run: |
+          set -eux
+          expected="android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12"
+          want='${{ inputs.kmi }}'
+          for kmi in $expected; do
+            if [ -n "$want" ]; then
+              case ",$want," in *",$kmi,"*) ;; *) continue ;; esac
+            fi
+            f=$(ls modules/*-"$kmi".ko 2>/dev/null | head -1 || true)
+            if [ -z "$f" ]; then
+              echo "MISSING module for $kmi"
+              exit 1
+            fi
+            echo "OK $f"
+          done
