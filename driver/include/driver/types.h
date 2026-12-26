@@ -17,7 +17,7 @@
 #endif
 
 #ifndef TARGET_PACKAGE
-#define TARGET_PACKAGE "com.tencent.tmgp.sgame"
+#define TARGET_PACKAGE "com.dts.freefiremax"
 #endif
 
 /* Binary layout requires 10 slots at offsets 0x1004..0x10C4. */
